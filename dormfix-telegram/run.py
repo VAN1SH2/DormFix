@@ -27,6 +27,7 @@ CODE = re.compile(r"[A-Za-z0-9_-]{43}")
 PAGE_SIZE = 6
 MAX_PHOTOS = 3
 PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_TRACKED_CHATS = 4096
 
 
 def inline(*rows):
@@ -62,6 +63,12 @@ class Pending:
     expires_at: float = field(default_factory=lambda: monotonic() + 900)
 
 
+@dataclass
+class ChatMessages:
+    screen: list[int] = field(default_factory=list)
+    hint: int | None = None
+
+
 class Bot:
     def __init__(self, telegram, api, website):
         self.telegram = telegram
@@ -69,9 +76,53 @@ class Bot:
         self.website = website.rstrip("/") + "/"
         self.pending = {}
         self.already_sent = OrderedDict()
+        self.temporary = OrderedDict()
 
     def send(self, chat_id, text, markup=None):
-        self.telegram.send(chat_id, text, markup)
+        return self.telegram.send(chat_id, text, markup)["message_id"]
+
+    def delete_temporary(self, chat_id, *message_ids):
+        ids = [message_id for message_id in message_ids if message_id]
+        if not ids:
+            return
+        try:
+            self.telegram.call("deleteMessages", {"chat_id": chat_id, "message_ids": ids}, timeout=4)
+        except ServiceError as error:
+            LOG.debug("Не удалось удалить временные сообщения (%s)", error.status)
+
+    def chat_messages(self, chat_id):
+        messages = self.temporary.setdefault(chat_id, ChatMessages())
+        self.temporary.move_to_end(chat_id)
+        if len(self.temporary) > MAX_TRACKED_CHATS:
+            self.temporary.popitem(last=False)
+        return messages
+
+    def show(self, chat_id, text, markup=None):
+        chunks = [text[start:start + 1800] for start in range(0, len(text), 1800)]
+        sent = []
+        try:
+            for chunk in chunks[:-1]:
+                sent.append(self.send(chat_id, chunk))
+            sent.append(self.send(chat_id, chunks[-1], markup))
+        except ServiceError:
+            self.delete_temporary(chat_id, *sent)
+            raise
+        messages = self.chat_messages(chat_id)
+        self.delete_temporary(chat_id, *messages.screen, messages.hint)
+        messages.screen = sent
+        messages.hint = None
+
+    def hint(self, chat_id, text, markup=None):
+        sent = self.send(chat_id, text, markup)
+        messages = self.chat_messages(chat_id)
+        self.delete_temporary(chat_id, messages.hint)
+        messages.hint = sent
+
+    def finish_screen(self, chat_id, text):
+        self.send(chat_id, text, menu())
+        messages = self.temporary.pop(chat_id, None)
+        if messages:
+            self.delete_temporary(chat_id, *messages.screen, messages.hint)
 
     def set_pending(self, conversation_id, step, **values):
         self.pending[conversation_id] = Pending(step, values)
@@ -85,18 +136,18 @@ class Bot:
                 raise
             if invitation:
                 self.set_pending(chat_id, "invite_contact", invite_code=invitation)
-                self.send(chat_id, "Приглашение получено. Поделитесь своим номером, чтобы зарегистрироваться.", CONTACT)
+                self.show(chat_id, "Приглашение получено. Поделитесь своим номером, чтобы зарегистрироваться.", CONTACT)
             else:
-                self.send(chat_id, "Поделитесь своим номером, чтобы зарегистрироваться или привязать аккаунт жильца.", CONTACT)
+                self.show(chat_id, "Поделитесь своим номером, чтобы зарегистрироваться или привязать аккаунт жильца.", CONTACT)
             return
         if invitation:
-            self.send(chat_id, "У вас уже есть аккаунт жильца. Если вы переехали, обратитесь к коменданту.", menu())
+            self.show(chat_id, "У вас уже есть аккаунт жильца. Если вы переехали, обратитесь к коменданту.", menu())
             return
-        self.send(chat_id, "Здесь можно подать заявку, проверить её статус и получить уведомление о ходе ремонта.", menu())
+        self.show(chat_id, "Здесь можно подать заявку, проверить её статус и получить уведомление о ходе ремонта.", menu())
 
     def request_link_code(self, chat_id):
         self.set_pending(chat_id, "link")
-        self.send(
+        self.show(
             chat_id,
             f"Войдите на сайт жильца и выберите «Привязать Telegram» в профиле. Пришлите код из кабинета.\n{self.website}",
             REMOVE_KEYBOARD,
@@ -104,7 +155,7 @@ class Bot:
 
     def contact(self, chat_id, sender, contact, forwarded):
         if forwarded or contact.get("user_id") != sender:
-            self.send(chat_id, "Отправьте свой контакт через кнопку.", CONTACT)
+            self.hint(chat_id, "Отправьте свой контакт через кнопку.", CONTACT)
             return
         data = {"chat_id": chat_id, "contact_user_id": sender, "phone": contact["phone_number"]}
         if self.api.call("/check-phone", body=data)["registered"]:
@@ -114,19 +165,20 @@ class Bot:
         if pending and pending.step == "invite_contact" and pending.expires_at > monotonic():
             data.update(pending.values)
         self.set_pending(chat_id, "name", **data)
-        self.send(chat_id, "Напишите ваши фамилию и имя.", REMOVE_KEYBOARD)
+        self.show(chat_id, "Напишите ваши фамилию и имя.", REMOVE_KEYBOARD)
 
     def register(self, chat_id, data):
         self.api.call("/register", body=data)
         self.pending.pop(chat_id, None)
-        self.send(chat_id, "Вы зарегистрированы. Теперь можно подать заявку.", menu())
+        self.finish_screen(chat_id, "Вы зарегистрированы. Теперь можно подать заявку.")
 
     def new_request(self, chat_id):
         self.api.call("/requests", query={"chat_id": chat_id, "limit": 1})
-        self.set_pending(chat_id, "category")
-        self.send(
+        draft = token_hex(6)
+        self.set_pending(chat_id, "category", draft=draft)
+        self.show(
             chat_id, "Выберите категорию заявки.",
-            inline(*([button(label, "category:" + key)] for key, label in CATEGORIES.items())),
+            inline(*([button(label, f"category:{draft}:{key}")] for key, label in CATEGORIES.items())),
         )
 
     def request_list(self, chat_id, status="", offset=0):
@@ -150,7 +202,7 @@ class Bot:
             page.append(button("Далее", f"list:{status or 'all'}:{offset + PAGE_SIZE}"))
         if page:
             rows.append(page)
-        self.send(chat_id, "Мои заявки" if entries else "В этом списке пока нет заявок.", inline(*rows))
+        self.show(chat_id, "Мои заявки" if entries else "В этом списке пока нет заявок.", inline(*rows))
 
     def request_detail(self, chat_id, request_id):
         result = self.api.call(f"/requests/{request_id}", query={"chat_id": chat_id})
@@ -173,17 +225,15 @@ class Bot:
             message += f"\n\nФотографий в заявке: {len(result['photos'])}"
         if events:
             message += "\n\nИстория\n" + "\n".join("• " + event for event in events)
-        for start in range(0, len(message), 1800):
-            self.send(chat_id, message[start:start + 1800])
+        self.show(chat_id, message, inline([button("К списку заявок", "list:all:0")]))
 
     def password_code(self, chat_id):
         result = self.api.call("/password-code", body={"chat_id": chat_id})
-        self.send(
+        self.finish_screen(
             chat_id,
             f"Код для установки пароля на сайте\n{result['code']}\n\n"
             "Код действует 10 минут. Введите его на сайте и придумайте пароль.\n"
             f"{self.website}#set-password",
-            menu(),
         )
 
     def request_confirmation(self, chat_id, pending, message):
@@ -191,11 +241,11 @@ class Bot:
         rows = [[button("Отправить заявку", f"submit:{draft}")]]
         if pending.values["files"]:
             rows.append([button("Убрать все фото", f"clearphotos:{draft}")])
-        self.send(chat_id, message, inline(*rows))
+        self.show(chat_id, message, inline(*rows))
 
     def prepare_request(self, chat_id, category, description):
         if not 1 <= len(description) <= 5000:
-            self.send(chat_id, "Напишите описание длиной до 5000 символов.")
+            self.hint(chat_id, "Напишите описание длиной до 5000 символов.")
             return None
         self.set_pending(
             chat_id, "photos", category=category, description=description, files=[], draft=token_hex(6),
@@ -205,13 +255,13 @@ class Bot:
     def attach_photo(self, chat_id, sizes, caption):
         pending = self.pending.get(chat_id)
         if not pending or pending.expires_at <= monotonic():
-            return self.send(chat_id, "Чтобы прикрепить фото, начните заявку через /new.")
+            return self.hint(chat_id, "Чтобы прикрепить фото, начните заявку через /new.")
         if pending.step == "description" and caption:
             pending = self.prepare_request(chat_id, pending.values["category"], caption)
             if pending is None:
                 return
         if pending.step != "photos":
-            return self.send(chat_id, "Сначала укажите категорию и опишите поломку.")
+            return self.hint(chat_id, "Сначала укажите категорию и опишите поломку.")
         files = pending.values["files"]
         if len(files) >= MAX_PHOTOS:
             return self.request_confirmation(chat_id, pending, "Уже добавлено 3 фото.")
@@ -244,7 +294,7 @@ class Bot:
                 "chat_id": chat_id, "request": {"category": category, "description": description},
             })
         self.pending.pop(chat_id, None)
-        self.send(chat_id, f"Заявка №{result['id']} принята. Статус «Новая».", menu())
+        self.finish_screen(chat_id, f"Заявка №{result['id']} принята. Статус «Новая».")
 
     def continue_form(self, chat_id, text):
         pending = self.pending.get(chat_id)
@@ -252,21 +302,21 @@ class Bot:
             return self.start(chat_id)
         if pending.step == "name":
             if not 1 <= len(text) <= 150:
-                return self.send(chat_id, "Фамилия и имя должны занимать до 150 символов.")
+                return self.hint(chat_id, "Фамилия и имя должны занимать до 150 символов.")
             if "invite_code" in pending.values:
                 return self.register(chat_id, {**pending.values, "full_name": text})
             self.set_pending(chat_id, "register", **pending.values, full_name=text)
-            return self.send(chat_id, "Пришлите код комнаты, который выдал комендант.")
+            return self.show(chat_id, "Пришлите код комнаты, который выдал комендант.")
         if pending.step in {"register", "link"} and not CODE.fullmatch(text):
-            return self.send(chat_id, "Проверьте код. Скопируйте его целиком и отправьте ещё раз.")
+            return self.hint(chat_id, "Проверьте код. Скопируйте его целиком и отправьте ещё раз.")
         if pending.step == "register":
             return self.register(chat_id, {**pending.values, "invite_code": text})
         if pending.step == "invite_contact":
-            return self.send(chat_id, "Нажмите кнопку «Отправить мой номер».", CONTACT)
+            return self.hint(chat_id, "Нажмите кнопку «Отправить мой номер».", CONTACT)
         if pending.step == "link":
             self.api.call("/link", body={"chat_id": chat_id, "code": text})
             self.pending.pop(chat_id, None)
-            return self.send(chat_id, "Аккаунт привязан. Ваши заявки доступны здесь и на сайте.", menu())
+            return self.finish_screen(chat_id, "Аккаунт привязан. Ваши заявки доступны здесь и на сайте.")
         if pending.step == "description":
             draft = self.prepare_request(chat_id, pending.values["category"], text)
             if draft:
@@ -274,7 +324,7 @@ class Bot:
             return
         if pending.step == "photos":
             return self.request_confirmation(chat_id, pending, "Пришлите фото или нажмите «Отправить заявку».")
-        self.send(chat_id, "Выберите категорию кнопкой или начните заново через /new.")
+        self.hint(chat_id, "Выберите категорию кнопкой или начните заново через /new.")
 
     def handle_text(self, chat_id, text):
         command = text.split(maxsplit=1)[0].split("@", 1)[0] if text.startswith("/") else text
@@ -295,18 +345,21 @@ class Bot:
         elif command == "/link":
             self.request_link_code(chat_id)
         elif command.startswith("/"):
-            self.send(chat_id, "Доступно /start, /new, /requests, /password и /link.")
+            self.hint(chat_id, "Доступно /start, /new, /requests, /password и /link.")
         else:
             self.continue_form(chat_id, text)
 
     def callback(self, chat_id, callback):
         self.telegram.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
         data = callback.get("data", "").split(":")
-        if data[0] == "category" and len(data) == 2 and data[1] in CATEGORIES:
+        if data[0] == "category" and len(data) == 3 and data[2] in CATEGORIES:
             pending = self.pending.get(chat_id)
-            if pending and pending.step == "category" and pending.expires_at > monotonic():
-                self.set_pending(chat_id, "description", category=data[1])
-                self.send(chat_id, "Опишите, что нужно починить. Чтобы выйти из формы, отправьте /cancel.")
+            if (
+                pending and pending.step == "category"
+                and pending.expires_at > monotonic() and pending.values["draft"] == data[1]
+            ):
+                self.set_pending(chat_id, "description", category=data[2])
+                self.show(chat_id, "Опишите, что нужно починить. Чтобы выйти из формы, отправьте /cancel.")
         elif data[0] == "item" and len(data) == 2 and data[1].isascii() and data[1].isdigit():
             self.request_detail(chat_id, int(data[1]))
         elif data[0] == "list" and len(data) == 3 and data[1] in {*STATUS, "all"} and data[2].isascii() and data[2].isdigit():
@@ -341,7 +394,7 @@ class Bot:
             elif text := message.get("text", "").strip():
                 self.handle_text(chat_id, text)
             elif chat_id in self.pending:
-                self.send(chat_id, "В этом шаге отправьте текст или используйте кнопку.")
+                self.hint(chat_id, "В этом шаге отправьте текст или используйте кнопку.")
         except ServiceError as error:
             if error.service != "DormFix":
                 raise
@@ -349,15 +402,15 @@ class Bot:
 
     def report_api_error(self, chat_id, error):
         if error.status == 404:
-            self.send(chat_id, "Запись недоступна. Для регистрации или привязки нажмите /start.")
+            self.hint(chat_id, "Запись недоступна. Для регистрации или привязки нажмите /start.")
         elif error.status == 401:
-            self.send(chat_id, "Аккаунт недоступен. Обратитесь к коменданту.")
+            self.hint(chat_id, "Аккаунт недоступен. Обратитесь к коменданту.")
         elif error.status in {400, 409}:
-            self.send(chat_id, f"{error}. Проверьте данные или нажмите /start.")
+            self.hint(chat_id, f"{error}. Проверьте данные или нажмите /start.")
         elif error.status == 422:
-            self.send(chat_id, "Проверьте введённые данные.")
+            self.hint(chat_id, "Проверьте введённые данные.")
         else:
-            self.send(chat_id, "Сервис сейчас недоступен. Попробуйте чуть позже.")
+            self.hint(chat_id, "Сервис сейчас недоступен. Попробуйте чуть позже.")
 
     def notifications(self, stop):
         while not stop.is_set():
